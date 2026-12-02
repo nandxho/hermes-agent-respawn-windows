@@ -215,6 +215,35 @@ def reclaim_error(conn, task_id, claim_lock) -> str:
     return f"stale_lock={claim_lock}" + (f" [{note}]" if note else "")
 
 
+#: The owner's admission outcome that means the attempt was STOPPED from the outside.
+#: A reclaim, a gateway-shutdown SIGTERM and a cancelled generation all settle the
+#: admission ``interrupted``; none of them says anything about the card's own work.
+INTERRUPTED_ADMISSION = 'interrupted'
+
+#: What ``owner_attempt_note`` renders for it (see above).
+INTERRUPTED_NOTE = f'owner admission settled {INTERRUPTED_ADMISSION}'
+
+
+def attempt_interrupted(note) -> bool:
+    """True when an owner attempt note reports an interruption rather than a failure.
+
+    Only ``interrupted`` qualifies: the engine stopped an attempt that never got to
+    finish. ``failed``/``unknown`` are not evidence of an interruption, and an empty
+    note is not evidence of anything.
+    """
+    return str(note or '').strip() == INTERRUPTED_NOTE
+
+
+def interrupted_attempt(conn, task_id) -> str:
+    """This attempt's owner interruption note, or ``''`` when it ended another way.
+
+    Must be asked while the run is still the task's ``current_run_id`` (the receipt and
+    the run events hang off it), i.e. before the run is closed.
+    """
+    note = owner_attempt_note(conn, task_id)
+    return note if attempt_interrupted(note) else ""
+
+
 def apply_attempt_note(conn, task_id, pid, dead) -> None:
     """Fold the owner's own record of how the attempt ended into ONE dead worker's booking.
 

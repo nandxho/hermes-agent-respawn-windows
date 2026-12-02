@@ -2401,6 +2401,12 @@ def release_stale_claims(
             if owner_reclaim_blocked_after_kill(conn, row["id"], signalled=bool(termination.get("termination_attempted"))):
                 continue
             retry_status, error = _retry_status_for_run(conn, row["id"]), reclaim_error(conn, row["id"], row["claim_lock"])
+            # Asked while the run is still ``current_run_id``: the owner's receipt hangs off it.
+            # An admission the owner settled ``interrupted`` means the attempt was stopped from
+            # outside the card, so the reclaim must not spend its retry budget either (the crash
+            # sweep books the same class as ``infra_interrupted``).
+            from hermes_cli.kanban_owner_recovery import interrupted_attempt
+            interrupted = interrupted_attempt(conn, row["id"])
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
@@ -2424,18 +2430,32 @@ def release_stale_claims(
                     "host_local": host_local,
                     "heartbeat_stale": bool(heartbeat_stale),
                     "retry_status": retry_status,
+                    # The reclaimed event is what tells an operator the attempt was stopped
+                    # from outside the card instead of failing on its own.
+                    **({"owner_interrupted": True, "infrastructure": True} if interrupted else {}),
                 },
             )
             reclaimed += 1
         # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``):
         # the run ended without a verdict, so it counts toward the breaker and a
         # trip flips the task to ``blocked`` + ``gave_up`` on top of ``reclaimed``.
+        # Exception: an attempt the owner settled ``interrupted`` was stopped from
+        # outside the card — it never produced a verdict, so it keeps the budget and
+        # the card stays retryable (``infrastructure=True``).
         _record_task_failure(
             conn, row["id"], error,
             outcome="reclaimed", failure_limit=failure_limit,
             release_claim=False, end_run=False,
-            event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
+            infrastructure=bool(interrupted),
+            event_payload_extra={
+                "worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status,
+                **({"owner_interrupted": interrupted} if interrupted else {}),
+            },
         )
+        if interrupted:
+            # Loop guard, same as the crash sweep: a card stopped from outside over and
+            # over is a stuck card, not a sick host, so it gets parked (typed) at the limit.
+            _bound_infra_interruptions(conn, [row["id"]])
         # Post-commit observer; every non-reclaim branch ``continue``d above.
         if _kanban_observer_consumed("on_kanban_worker_stale_claim"):
             _fire_kanban_lifecycle_hook(
@@ -4247,6 +4267,7 @@ from hermes_cli.kanban_db_dispatch import (
     DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,
     DispatchResult,
     _clear_failure_counter,
+    _bound_infra_interruptions,
     _defer_reclaim_for_live_worker,
     _pid_alive,
     _record_task_failure,

@@ -218,7 +218,10 @@ def test_an_elapsed_claim_never_stays_running_after_one_tick(board, shape, error
     assert row["status"] == "ready"
     assert run["outcome"] == "reclaimed"
     assert error in run["error"]
-    assert row["consecutive_failures"] == 1
+    # An attempt the owner settled ``interrupted`` was stopped from outside the card, so it
+    # keeps the retry budget (t_96e744eb); a lost managed worker is a verdict and still counts.
+    interrupted = shape.get("owner") and not shape.get("worker_lost")
+    assert row["consecutive_failures"] == (0 if interrupted else 1)
 
 
 def test_a_settled_receipt_with_a_live_gateway_owner_no_longer_holds_the_claim(board):
