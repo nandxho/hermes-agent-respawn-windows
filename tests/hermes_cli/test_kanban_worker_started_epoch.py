@@ -69,12 +69,20 @@ def test_fingerprint_has_no_empty_leading_field(board):
     pipe-leading value is what made the column look like a corrupt compound and unparseable as time."""
     conn = board
     tid, _ = _spawned(conn)
-    fingerprint = conn.execute("SELECT worker_started_at FROM tasks WHERE id = ?", (tid,)).fetchone()[0]
+    row = conn.execute(
+        "SELECT typeof(worker_started_at), worker_started_at FROM tasks WHERE id = ?", (tid,)
+    ).fetchone()
+    kind, fingerprint = row[0], row[1]
     assert not str(fingerprint).startswith("|")
     assert str(fingerprint).strip("|") != ""
     if "|" in str(fingerprint):
         head, _, tail = str(fingerprint).partition("|")
         assert head and tail, "a compound fingerprint needs both halves"
+    else:
+        # No instantiation witness (macOS): the start time alone is the fingerprint and it is stored as
+        # the integer it is — a digit string would only be coerced back by column affinity, leaving the
+        # stored value and the event payload differing in type (which is how `"|centésimas"` hid).
+        assert kind == "integer", f"a witness-less fingerprint must be an integer, not {kind}"
 
 
 def test_duration_of_a_finished_run_is_measurable_in_minutes(board):
