@@ -363,18 +363,26 @@ def _pid_alive(pid: Optional[int]) -> bool:
 UNVERIFIED_WORKER_FINGERPRINT = "unverified"
 
 
-def _process_fingerprint(pid: int) -> Optional[str]:
+def _process_fingerprint(pid: int) -> Optional[object]:
     """Restart-stable identity of a live process: ``"<instantiation epoch>|<start time>"``. The start
     time alone (``/proc/<pid>/stat`` field 22 on Linux) is clock ticks since THIS boot, so a row that
     survives a reboot could match an unrelated process with the same PID and the same tick value;
     ``gateway.drain_control.current_instantiation_epoch`` (``boot_id`` + PID-1 start) changes on every
-    reboot / container recreate, so the composed value never survives one. ``None`` when unreadable."""
+    reboot / container recreate, so the composed value never survives one. Where no instantiation
+    witness exists (no ``/proc``: macOS, Windows) the start time alone IS the identity — it comes from
+    psutil's clock-step-stable create time (epoch centiseconds), which never repeats across boots — and
+    the bare value is emitted instead of the empty ``"|<start>"`` field that read as a corrupt compound
+    value on every row (t_7628b424). ``None`` when unreadable. NOT a timestamp: spawn time in epoch
+    seconds is ``task_runs.worker_started_epoch`` (see ``_set_worker_pid``). Without a witness the
+    start time is returned as the INT it already is (a digit ``str`` would only be coerced back by
+    INTEGER column affinity, leaving the stored value and the event payload differing in type)."""
     from gateway.drain_control import current_instantiation_epoch
     from gateway.status import get_process_start_time
     start = get_process_start_time(int(pid))
     if start is None:
         return None
-    return f"{current_instantiation_epoch()}|{start}"
+    epoch = current_instantiation_epoch()
+    return f"{epoch}|{start}" if epoch else int(start)
 
 
 def _worker_alive(pid: Optional[int], started_at) -> bool:
@@ -1499,20 +1507,32 @@ def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int, *, run_id=
     fingerprint is what lets every later liveness/kill decision tell OUR worker from a process that
     recycled the PID after a reboot. A failed capture is persisted as ``UNVERIFIED_WORKER_FINGERPRINT``,
     never NULL: NULL is the legacy pre-fingerprint row whose bare-PID kill authority a new spawn must
-    not inherit."""
-    started_at = _process_fingerprint(int(pid)) or UNVERIFIED_WORKER_FINGERPRINT
+    not inherit.
+
+    ``worker_started_epoch`` is a DIFFERENT fact, written in the same txn and never derived from the
+    fingerprint: the spawn instant as epoch SECONDS (int). The fingerprint cannot carry it — its second
+    field is epoch centiseconds on macOS and clock ticks on Linux, and on macOS the leading witness was
+    empty, so the column read as ``"|<centésimas>"`` and durations came out in year 58888 (t_7628b424).
+    Measurement reads this column (falling back to ``task_runs.started_at``); liveness reads the
+    fingerprint. Both are published so the value is typed and sane from the first spawn."""
+    fingerprint = _process_fingerprint(int(pid)) or UNVERIFIED_WORKER_FINGERPRINT
+    started_epoch = int(time.time())
     with _kb.write_txn(conn):
         if run_id is None:
             run_id = _kb._current_run_id(conn, task_id)
         cur = conn.execute(
-            "UPDATE tasks SET worker_pid = ?, worker_started_at = ? WHERE id = ? AND status = 'running' "
+            "UPDATE tasks SET worker_pid = ?, worker_started_at = ?, worker_started_epoch = ? "
+            "WHERE id = ? AND status = 'running' "
             "AND current_run_id IS ? AND worker_pid IS NULL "
             "AND (? IS NULL OR claim_lock = ?)",
-            (int(pid), started_at, task_id, run_id, claim_lock, claim_lock))
+            (int(pid), fingerprint, started_epoch, task_id, run_id, claim_lock, claim_lock))
         if cur.rowcount:
-            conn.execute("UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
-                         (int(pid), started_at, run_id))
-        _kb._append_event(conn, task_id, "spawned", {"pid": int(pid), "started_at": started_at}, run_id=run_id)
+            conn.execute("UPDATE task_runs SET worker_pid = ?, worker_started_at = ?, "
+                         "worker_started_epoch = ? WHERE id = ?",
+                         (int(pid), fingerprint, started_epoch, run_id))
+        _kb._append_event(conn, task_id, "spawned",
+                          {"pid": int(pid), "started_at": fingerprint, "started_epoch": started_epoch},
+                          run_id=run_id)
 
 
 def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: int) -> bool:
@@ -1524,6 +1544,7 @@ def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: i
     ``run_id`` is no longer the card's live run: the card was reclaimed before this worker got here,
     and it must exit without working it."""
     started_at = _process_fingerprint(int(pid)) or UNVERIFIED_WORKER_FINGERPRINT
+    started_epoch = int(time.time())
     with _kb.write_txn(conn):
         row = conn.execute("SELECT status, current_run_id, worker_pid, claim_lock FROM tasks WHERE id = ?",
                            (task_id,)).fetchone()
@@ -1531,11 +1552,14 @@ def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: i
             return False
         # Liveness checks are host-local: a pid from another host (or pid namespace) proves nothing here.
         if row["worker_pid"] is None and (row["claim_lock"] or "").startswith(_kb._host_prefix()):
-            conn.execute("UPDATE tasks SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
-                         (int(pid), started_at, task_id))
-            conn.execute("UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
-                         (int(pid), started_at, int(run_id)))
-            _kb._append_event(conn, task_id, "worker_registered", {"pid": int(pid), "started_at": started_at},
+            conn.execute("UPDATE tasks SET worker_pid = ?, worker_started_at = ?, "
+                         "worker_started_epoch = ? WHERE id = ?",
+                         (int(pid), started_at, started_epoch, task_id))
+            conn.execute("UPDATE task_runs SET worker_pid = ?, worker_started_at = ?, "
+                         "worker_started_epoch = ? WHERE id = ?",
+                         (int(pid), started_at, started_epoch, int(run_id)))
+            _kb._append_event(conn, task_id, "worker_registered",
+                              {"pid": int(pid), "started_at": started_at, "started_epoch": started_epoch},
                               run_id=int(run_id))
     return True
 

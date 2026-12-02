@@ -85,17 +85,28 @@ def test_same_pid_and_start_tick_on_another_boot_is_foreign(board, monkeypatch):
     this boot (the Linux start time is clock ticks since boot, so that recurs), but the persisted
     instantiation epoch does not. The worker is foreign: claim released, zero signals."""
     from gateway import drain_control
+    from gateway.status import get_process_start_time
 
     conn = board
     killed = []
     live_fingerprint = kbd._process_fingerprint(os.getpid())
-    assert live_fingerprint is not None and live_fingerprint.split("|", 1)[1] == str(
-        __import__("gateway.status", fromlist=["x"]).get_process_start_time(os.getpid()))
+    assert live_fingerprint is not None
+    text = str(live_fingerprint)
+    start_part = text.rsplit("|", 1)[-1]
+    assert start_part == str(get_process_start_time(os.getpid()))
     tid = _claimed_running(conn, pid=os.getpid(), started_at=live_fingerprint, max_runtime=1)
     assert kbd._worker_alive(os.getpid(), live_fingerprint) is True
 
+    if "|" not in text:
+        # No instantiation witness on this host (no /proc: macOS, Windows). The start time alone is
+        # the identity there — it is not boot-relative — and the value carries no empty leading field.
+        assert live_fingerprint == int(start_part)
+        assert kbd._worker_alive(os.getpid(), int(start_part)) is True
+        assert kbd._worker_alive(os.getpid(), "|" + start_part) is False  # the old corrupt shape
+        return
+
     # Same PID, same start tick, different boot identity.
-    other_boot = "deadbeef-boot:1|" + live_fingerprint.split("|", 1)[1]
+    other_boot = "deadbeef-boot:1|" + start_part
     with kb.write_txn(conn):
         conn.execute("UPDATE tasks SET worker_started_at = ? WHERE id = ?", (other_boot, tid))
     assert kbd._worker_alive(os.getpid(), other_boot) is False

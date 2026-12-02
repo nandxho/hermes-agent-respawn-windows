@@ -617,6 +617,9 @@ class Task:
     # Column semantics: see SCHEMA_SQL.
     consecutive_failures: int = 0
     worker_pid: Optional[int] = None
+    # Spawn instant of worker_pid, epoch SECONDS — the measurement field (durations). Deliberately not
+    # ``worker_started_at``: that one is the restart-stable fingerprint, never a timestamp.
+    worker_started_epoch: Optional[int] = None
     last_failure_error: Optional[str] = None
     max_runtime_seconds: Optional[int] = None
     last_heartbeat_at: Optional[int] = None
@@ -664,7 +667,8 @@ _TASK_REQUIRED_COLUMNS = (
     "id", "title", "body", "assignee", "status", "priority", "created_by",
     "workspace_kind", "workspace_path", "claim_lock",
 )
-_TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expires", "last_heartbeat_at")
+_TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expires", "last_heartbeat_at",
+                       "worker_started_epoch")
 # Later-added columns read as NULL when absent from the row.
 _TASK_OPTIONAL_COLUMNS = (
     "branch_name", "project_id", "tenant", "result", "idempotency_key", "worker_pid",
@@ -690,6 +694,8 @@ class Run:
     claim_lock: Optional[str]
     claim_expires: Optional[int]
     worker_pid: Optional[int]
+    # Spawn instant of worker_pid, epoch SECONDS (measurement; see tasks.worker_started_epoch).
+    worker_started_epoch: Optional[int]
     max_runtime_seconds: Optional[int]
     last_heartbeat_at: Optional[int]
     started_at: int
@@ -708,7 +714,9 @@ class Run:
                     "worker_pid", "max_runtime_seconds", "outcome", "summary", "error",
                 )
             },
-            **{col: _to_epoch(row[col]) for col in ("claim_expires", "last_heartbeat_at", "ended_at")},
+            **{col: _to_epoch(_row_get(row, col)) for col in (
+                "claim_expires", "last_heartbeat_at", "ended_at", "worker_started_epoch",
+            )},
             id=int(row["id"]), started_at=_to_epoch(row["started_at"]) or 0,
             metadata=_json_or(_lossy_text(row["metadata"])),
         )
@@ -808,8 +816,14 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- AND fingerprint to agree, so a PID recycled after a reboot is never read as our worker or
     -- signalled. NULL = legacy row (pre-fingerprint spawn); 'unverified' = capture failed at
     -- spawn (held while live, never signalled). Column keeps its INTEGER affinity for the
-    -- start-time-only integer values older rows carry.
+    -- start-time-only integer values older rows carry. NOT a timestamp — see worker_started_epoch.
     worker_started_at    INTEGER,
+    -- Spawn instant of worker_pid, epoch SECONDS as an INTEGER (kanban_db_dispatch._set_worker_pid),
+    -- written beside the fingerprint and never from it: the fingerprint's start field is epoch
+    -- centiseconds on macOS and clock ticks on Linux, so subtracting it from completed_at produced
+    -- durations in year 58888. This is the measurement field (durations, per-profile medians); it
+    -- survives worker_pid being cleared so closed runs stay measurable.
+    worker_started_epoch INTEGER,
     -- Short excerpt of the most recent failure's error text.
     last_failure_error   TEXT,
     max_runtime_seconds  INTEGER,
@@ -921,6 +935,9 @@ CREATE TABLE IF NOT EXISTS task_runs (
     -- worker_pid after the run ends so a worker that outlives its terminal transition can
     -- still be found and reaped; NULL = legacy row, never signalled.
     worker_started_at   INTEGER,
+    -- Spawn instant of worker_pid, epoch SECONDS (see tasks.worker_started_epoch). The measurement
+    -- field: duration of a run is ended_at - worker_started_epoch, per profile.
+    worker_started_epoch INTEGER,
     max_runtime_seconds INTEGER,
     last_heartbeat_at   INTEGER,
     started_at          INTEGER NOT NULL,
@@ -2661,6 +2678,15 @@ def complete_task(
     auditable event. Approving a card out of ``review`` stays exempt.
     """
     now = int(time.time())
+    # `summary` ES el motivo del cierre. El help del CLI promete «--summary falls
+    # back to --result if omitted», pero el UPDATE de abajo escribia `result` tal
+    # cual (None) y la fila quedaba MUDA: medido el 01-dic-2026, 149 de 171
+    # cierres del dia con `result` vacio y `result_len: 0` en su evento. Aqui se
+    # materializa la promesa — si no hay `result` utilizable, el `summary` ES el
+    # `result`. No inventa texto: un cierre sin `result` NI `summary` sigue
+    # rechazandose en _gate_empty_completion.
+    if not (isinstance(result, str) and result.strip()) and isinstance(summary, str) and summary.strip():
+        result = summary
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
     if not _parents_satisfied(conn, task_id):
         return False
