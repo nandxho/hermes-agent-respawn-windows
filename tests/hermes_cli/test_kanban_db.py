@@ -564,6 +564,14 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
 
     monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway")
+    # The managed-gateway branch of ``restart_safe_gateway_child_argv`` starts with
+    # ``if not _IS_LINUX: return in_process``: on macOS the real probe verdict is
+    # never reached, the boundary returns the command unchanged and the
+    # ``AssertionError`` below became the spawn failure — an ordinary (correctly
+    # charged) one. Pin the platform so the real refusal path raises
+    # ``RestartSafeScopeUnavailable`` here exactly as it does on the Linux hosts
+    # that run a systemd-supervised gateway, and the assertions stay untouched.
+    monkeypatch.setattr(process_registry, "_IS_LINUX", True)
     monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: False)
     monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
 
