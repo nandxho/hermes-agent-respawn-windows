@@ -6,8 +6,9 @@
 
 Qué hace: rellena el instante de arranque del worker (epoch en segundos) desde fuentes verificables
 —el propio fingerprint cuando es convertible, `started_at` de la misma fila, o la ejecución de la
-tarjeta— y deja en NULL lo que no tenga fuente, informándolo. Nunca toca `worker_started_at` (token
-de liveness) ni `worker_pid`. Ver `hermes_cli/kanban_worker_epoch.py` para el porqué.
+tarjeta— y deja en NULL lo que no tenga fuente, informándolo. Además quita el pipe vacío de los
+fingerprints `"|<centésimas>"` (misma forma que ya emite el escritor nuevo) en filas sin worker vivo.
+Nunca toca `worker_pid`. Ver `hermes_cli/kanban_worker_epoch.py` para el porqué.
 """
 from __future__ import annotations
 
@@ -22,6 +23,17 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from hermes_cli import kanban_worker_epoch as kwe
+
+
+def _pid_live(pid: int) -> bool:
+    """Sonda de existencia real del PID (misma que usa el motor para el guard anti-reciclado).
+
+    Se importa dentro de la función porque `kanban_db_dispatch` arrastra medio runtime; el reparador
+    sólo lo necesita cuando hay fingerprints con pipe sobre filas con `worker_pid`.
+    """
+    from hermes_cli.kanban_db_dispatch import _pid_alive
+
+    return _pid_alive(int(pid))
 
 
 def board_roots() -> list[Path]:
@@ -82,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
                     dest.close()
                 print(f"respaldo: {backup}", file=sys.stderr)
 
-        report = kwe.repair(conn, apply=args.apply)
+        report = kwe.repair(conn, apply=args.apply, is_alive=_pid_live)
         report["db"] = str(path)
         if args.apply:
             # Re-verificación con el board ya escrito: la simulación no debe mentir.
@@ -98,7 +110,10 @@ def main(argv: list[str] | None = None) -> int:
     tables = report["tables"]
     written = sum(data["written"] for data in tables.values())
     remaining = sum(data["missing_after"] for data in tables.values())
+    normalized = sum((data.get("fingerprints") or {}).get("normalized", 0) for data in tables.values())
+    pipe_left = sum((data.get("fingerprints") or {}).get("pipe_left", 0) for data in tables.values())
     print(f"escritas: {written} · siguen en NULL: {remaining} (sin fuente verificable)")
+    print(f"fingerprints normalizados: {normalized} · con pipe restante: {pipe_left}")
     if args.apply:
         again = report["verify"]["tables"]
         pending = sum(data["planned"] for data in again.values())

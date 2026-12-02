@@ -410,6 +410,13 @@ def _pid_recycled(pid: Optional[int], started_at) -> bool:
     if started_at == UNVERIFIED_WORKER_FINGERPRINT:
         return True
     if isinstance(started_at, str) and "|" in started_at:
+        prefix, _, suffix = started_at.partition("|")
+        if not prefix and suffix.isdigit():
+            # `"|<start>"`: the empty compound the pre-t_7628b424 writer left behind where no
+            # instantiation witness exists (macOS). The bare start time IS the fingerprint there, so
+            # compare against the bare value — otherwise every row an old writer registered reads as
+            # a stranger and a healthy worker loses its claim (or gets signalled) at the next tick.
+            return _process_fingerprint(int(pid)) != int(suffix)
         return _process_fingerprint(int(pid)) != started_at
     from gateway.status import _start_times_agree, get_process_start_time
     current = get_process_start_time(int(pid))

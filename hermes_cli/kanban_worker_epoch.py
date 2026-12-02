@@ -20,7 +20,11 @@ cerradas siguen siendo medibles.
 
 Reglas de esta reparación
 -------------------------
-1. **No se toca `worker_started_at`**: es el token de liveness. Reescribirlo inventaría hechos de
+1. **No se toca `worker_started_at`** salvo para quitarle el pipe vacío ``"|<centésimas>"`` →
+   ``int(centésimas)``, que es *exactamente* el valor que ya escribe el escritor nuevo en macOS
+   (misma forma, sin el artefacto de serialización). Se hace sólo en filas **sin `worker_pid`**: una
+   fila con worker vivo puede estar siendo comparada por un gateway antiguo aún en memoria, que
+   contrasta ``str`` con ``int`` y leería el cambio como PID reciclado. Reescribirlo inventaría hechos de
    proceso (podría hacer que un PID vivo se lea como ajeno, o al contrario).
 2. **No se toca `worker_pid`**.
 3. Un epoch sólo se escribe si hay **fuente verificable**, en este orden:
@@ -40,7 +44,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from typing import Any, Iterable, Optional, TypeGuard
+from typing import Any, Callable, Iterable, Optional, TypeGuard
 
 # Un epoch razonable: 2017-07-14 en adelante (el board no es anterior) y no más de un día en el futuro
 # (holgura de reloj entre hosts). Fuera de ahí, el valor no es un instante y no se escribe.
@@ -158,8 +162,53 @@ def plan_tasks(conn: sqlite3.Connection, now: int) -> list[tuple[str, int, str]]
     return plan
 
 
-def repair(conn: sqlite3.Connection, apply: bool = False, now: Optional[int] = None) -> dict[str, Any]:
-    """Rellena `worker_started_epoch` desde fuentes verificables. Sin `apply` sólo informa."""
+def plan_fingerprint_normalization(conn: sqlite3.Connection, table: str,
+                                   is_alive: Optional[Callable[[int], bool]] = None
+                                   ) -> list[tuple[Any, int]]:
+    """Filas con ``"|<centésimas>"`` en `worker_started_at` normalizables: ``(id, valor_int)``.
+
+    El escritor anterior a t_7628b424 componía ``f"{instantiation}|{start}"``; sin *boot witness*
+    (macOS) la primera parte era vacía y quedaba el pipe delante. El escritor nuevo emite el entero
+    desnudo, así que quitar el pipe no cambia el hecho, sólo el formato. Una fila con `worker_pid` sólo
+    entra si `is_alive` demuestra que ese proceso ya no existe: un gateway antiguo todavía en memoria
+    compara ``str`` contra ``int`` y leería la normalización de un worker VIVO como PID reciclado.
+    """
+    out: list[tuple[Any, int]] = []
+    for row_id, pid, raw in conn.execute(
+        "SELECT id, worker_pid, worker_started_at FROM " + table +
+        " WHERE typeof(worker_started_at) = 'text'"
+    ).fetchall():
+        if pid is not None and not (is_alive is not None and not _alive(is_alive, pid)):
+            continue
+        text = str(raw or "").strip()
+        if not text.startswith("|"):
+            continue
+        tail = text[1:]
+        if not tail.isdigit():
+            continue
+        value = int(tail)
+        if value < _CENTISECONDS_FLOOR:
+            continue
+        out.append((row_id, value))
+    return out
+
+
+def _alive(is_alive: Callable[[int], bool], pid: Any) -> bool:
+    """``is_alive`` a prueba de PIDs basura: ante cualquier duda (no entero, sonda que revienta) se
+    responde que SÍ vive, porque el coste de equivocarse es reescribir la fila de un worker sano."""
+    try:
+        return bool(is_alive(int(pid)))
+    except (TypeError, ValueError, OSError):
+        return True
+
+
+def repair(conn: sqlite3.Connection, apply: bool = False, now: Optional[int] = None,
+           is_alive: Optional[Callable[[int], bool]] = None) -> dict[str, Any]:
+    """Rellena `worker_started_epoch` desde fuentes verificables. Sin `apply` sólo informa.
+
+    `is_alive` (opcional) permite normalizar también los fingerprints `"|<centésimas>"` de filas cuyo
+    `worker_pid` ya no existe; sin sonda, esas filas se dejan como están.
+    """
     now = int(now if now is not None else time.time())
     report: dict[str, Any] = {"applied": False, "now": now, "tables": {}}
 
@@ -195,6 +244,29 @@ def repair(conn: sqlite3.Connection, apply: bool = False, now: Optional[int] = N
         missing_after = conn.execute(
             f"SELECT count(*) FROM {table} WHERE worker_started_epoch IS NULL"
         ).fetchone()[0]
+
+        fingerprint_plan = plan_fingerprint_normalization(conn, table, is_alive=is_alive)
+        normalized = 0
+        if apply and fingerprint_plan:
+            try:
+                for row_id, value in fingerprint_plan:
+                    # `typeof = 'text'` en el WHERE: si el worker volvió a arrancar entre el plan y el
+                    # UPDATE, la fila ya lleva un entero y no se pisa.
+                    cur = conn.execute(
+                        f"UPDATE {table} SET worker_started_at = ? "
+                        f"WHERE {key} = ? AND typeof(worker_started_at) = 'text'",
+                        (value, row_id),
+                    )
+                    normalized += cur.rowcount
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        pipe_left = conn.execute(
+            f"SELECT count(*) FROM {table} "
+            "WHERE typeof(worker_started_at) = 'text' AND worker_started_at LIKE '|%'"
+        ).fetchone()[0]
+
         report["tables"][table] = {
             "rows": total,
             "missing_before": missing_before,
@@ -202,6 +274,11 @@ def repair(conn: sqlite3.Connection, apply: bool = False, now: Optional[int] = N
             "written": written,
             "missing_after": missing_after,
             "by_source": by_source,
+            "fingerprints": {
+                "planned": len(fingerprint_plan),
+                "normalized": normalized,
+                "pipe_left": pipe_left,
+            },
         }
 
     report["applied"] = bool(apply)
@@ -230,6 +307,13 @@ def anomalies(conn: sqlite3.Connection, now: Optional[int] = None) -> dict[str, 
         keys = ("filled_and_closed", "wrong_type", "too_old", "in_future", "negative",
                 "negative_over_1min", "over_a_day")
         out[table] = dict(zip(keys, [value or 0 for value in row]))
+        # Fingerprints que aún llevan el pipe vacío del escritor anterior (`"|<centésimas>"`). Debería
+        # bajar a 0 en cuanto ningún gateway antiguo registre workers; mientras quede alguno es una fila
+        # que un lector viejo podría no reconocer.
+        out[table]["pipe_fingerprints"] = conn.execute(
+            f"SELECT count(*) FROM {table} "
+            "WHERE typeof(worker_started_at) = 'text' AND worker_started_at LIKE '|%'"
+        ).fetchone()[0]
     return out
 
 
@@ -327,6 +411,16 @@ def report_markdown(report: dict[str, Any], minutes: bool = True) -> str:
         lines.append(
             f"| `{table}` | {data['rows']} | {data['missing_before']} | {data['planned']} | "
             f"{data['written']} | {data['missing_after']} |"
+        )
+    lines.append("")
+    lines.append("Fingerprints con el pipe vacío en `worker_started_at` (se respetan los de un worker vivo):")
+    lines.append("")
+    lines.append("| tabla | normalizables | normalizados | pipe restante |")
+    lines.append("|---|---|---|---|")
+    for table, data in report["tables"].items():
+        fp = data.get("fingerprints") or {}
+        lines.append(
+            f"| `{table}` | {fp.get('planned', 0)} | {fp.get('normalized', 0)} | {fp.get('pipe_left', 0)} |"
         )
     lines.append("")
     for table, data in report["tables"].items():

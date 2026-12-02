@@ -102,7 +102,12 @@ def test_same_pid_and_start_tick_on_another_boot_is_foreign(board, monkeypatch):
         # the identity there — it is not boot-relative — and the value carries no empty leading field.
         assert live_fingerprint == int(start_part)
         assert kbd._worker_alive(os.getpid(), int(start_part)) is True
-        assert kbd._worker_alive(os.getpid(), "|" + start_part) is False  # the old corrupt shape
+        # The old writer left `"|<start>"` on these rows (empty instantiation field). Same start
+        # time, so it still identifies OUR worker: the row must not read as a stranger while an old
+        # writer keeps registering spawns (that would release a live claim or signal a healthy PID).
+        assert kbd._worker_alive(os.getpid(), "|" + start_part) is True
+        # A different start time under the same shape stays foreign.
+        assert kbd._worker_alive(os.getpid(), "|" + str(int(start_part) - 12345)) is False
         return
 
     # Same PID, same start tick, different boot identity.

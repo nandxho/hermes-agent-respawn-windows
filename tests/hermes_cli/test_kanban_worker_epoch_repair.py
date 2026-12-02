@@ -204,3 +204,73 @@ class TestProfileDurations:
 
     def test_empty_board_reports_nothing_rather_than_zero(self, db):
         assert kwe.profile_durations(db) == []
+
+
+class TestFingerprintNormalization:
+    """El pipe vacío `"|<centésimas>"` es formato, no un hecho: se quita donde no hay worker vivo."""
+
+    def test_the_empty_pipe_goes_away_on_a_finished_row(self, db):
+        _run(db, 1, "|179617287855", started_at=1796172878, ended_at=1796172900)
+
+        report = kwe.repair(db, apply=True, now=NOW)
+
+        assert report["tables"]["task_runs"]["fingerprints"]["normalized"] == 1
+        assert report["tables"]["task_runs"]["fingerprints"]["pipe_left"] == 0
+        kind, value = db.execute(
+            "SELECT typeof(worker_started_at), worker_started_at FROM task_runs WHERE id = 1"
+        ).fetchone()
+        assert (kind, value) == ("integer", 179617287855)
+
+    def test_a_row_with_a_live_worker_keeps_its_recorded_value(self, db):
+        # Un gateway antiguo todavía en memoria compara `str` contra el valor nuevo: normalizar la fila
+        # de un worker vivo la haría leer como PID reciclado (claim suelto o señal a un proceso sano).
+        db.execute(
+            "INSERT INTO tasks (id, status, worker_pid, worker_started_at)"
+            " VALUES ('t_live', 'running', 4242, '|179617287855')"
+        )
+
+        report = kwe.repair(db, apply=True, now=NOW)
+
+        assert report["tables"]["tasks"]["fingerprints"]["normalized"] == 0
+        assert db.execute("SELECT worker_started_at FROM tasks WHERE id = 't_live'").fetchone()[0] \
+            == "|179617287855"
+
+    def test_a_dead_pid_does_not_block_normalization(self, db):
+        # Con sonda del host: la fila es de un proceso que ya no existe, así que quitarlo del formato no
+        # puede confundir a ningún lector con un worker vivo.
+        db.execute(
+            "INSERT INTO tasks (id, status, worker_pid, worker_started_at)"
+            " VALUES ('t_dead', 'running', 4242, '|179617287855')"
+        )
+
+        report = kwe.repair(db, apply=True, now=NOW, is_alive=lambda pid: False)
+
+        assert report["tables"]["tasks"]["fingerprints"]["normalized"] == 1
+        assert db.execute("SELECT worker_started_at FROM tasks WHERE id = 't_dead'").fetchone()[0] \
+            == 179617287855
+
+    def test_a_probe_that_fails_counts_as_alive(self, db):
+        # Ante la duda no se toca: reescribir la fila de un worker sano cuesta más que dejar el pipe.
+        db.execute(
+            "INSERT INTO tasks (id, status, worker_pid, worker_started_at)"
+            " VALUES ('t_unknown', 'running', 4242, '|179617287855')"
+        )
+
+        report = kwe.repair(
+            db, apply=True, now=NOW,
+            is_alive=lambda pid: (_ for _ in ()).throw(OSError("ps no responde")),
+        )
+
+        assert report["tables"]["tasks"]["fingerprints"]["normalized"] == 0
+        assert db.execute("SELECT worker_started_at FROM tasks WHERE id = 't_unknown'").fetchone()[0] \
+            == "|179617287855"
+
+    def test_a_boot_witnessed_fingerprint_is_not_touched(self, db):
+        # `"<instanciación>|<ticks>"`: la cola son ticks desde el arranque, no un instante. Ahí el pipe
+        # es el formato correcto y quitarlo destruiría la identidad.
+        _run(db, 1, "deadbeef-boot:1|724889948", started_at=1796172878, ended_at=1796172900)
+
+        kwe.repair(db, apply=True, now=NOW)
+
+        assert db.execute("SELECT worker_started_at FROM task_runs WHERE id = 1").fetchone()[0] \
+            == "deadbeef-boot:1|724889948"
